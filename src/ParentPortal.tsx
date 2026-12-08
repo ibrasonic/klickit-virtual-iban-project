@@ -86,9 +86,38 @@ interface CheckoutSession {
   selectedPaymentMethod?: PaymentMethod;
   intendedAmount?: number;
   lastReceivedAmount?: number;
+  lastAppliedAmount?: number;
+  lastExcessAmount?: number;
   lastProviderTransactionId?: string;
   transferCount: number;
   status: CheckoutStatus;
+}
+
+interface ParentNotification {
+  id: string;
+  type: string;
+  title: string;
+  message: string;
+  createdAt: string;
+  readAt?: string;
+}
+
+interface WalletCredit {
+  id: string;
+  sourceTransactionId: string;
+  paymentMethod: PaymentMethod;
+  amount: number;
+  availableAmount: number;
+  createdAt: string;
+}
+
+interface RefundRequest {
+  id: string;
+  amount: number;
+  status: 'requested';
+  requestedAt: string;
+  expectedAt: string;
+  destination: string;
 }
 
 interface ParentOverviewData {
@@ -96,6 +125,12 @@ interface ParentOverviewData {
   students: ParentStudent[];
   familyOutstanding: number;
   payments: ParentPayment[];
+  wallet: {
+    balance: number;
+    credits: WalletCredit[];
+    refundRequests: RefundRequest[];
+  };
+  notifications: ParentNotification[];
   checkoutSession: CheckoutSession | null;
 }
 
@@ -369,17 +404,15 @@ function ParentDashboard({ data }: { data: ParentOverviewData }) {
           )}
         </article>
         <article className="panel parent-trust-card">
-          <p className="eyebrow">Protected payments</p>
-          <h2>Verified before reconciliation</h2>
+          <p className="eyebrow">Available credit</p>
+          <h2>{formatSar(data.wallet.balance)} in your wallet</h2>
           <p>
-            Klickit updates balances only after a provider credit is verified against the payment
-            intent, student Virtual IBAN, and selected invoice.
+            Use excess payments for another family fee or request a refund to the original payment
+            method.
           </p>
-          <div className="parent-security-points">
-            <span>✓ One active payment session</span>
-            <span>✓ Unique provider transaction IDs</span>
-            <span>✓ Shared parent and school records</span>
-          </div>
+          <Link className="button button-secondary" to="/parent/wallet">
+            Manage wallet
+          </Link>
         </article>
       </section>
     </>
@@ -578,6 +611,284 @@ function StudentInvoicesRoute({ data }: { data: ParentOverviewData }) {
   return <ParentInvoices data={data} selectedStudentId={studentId} />;
 }
 
+function ParentNotifications({
+  data,
+  refresh,
+}: {
+  data: ParentOverviewData;
+  refresh: () => Promise<void>;
+}) {
+  async function markRead(id: string) {
+    await api(`/api/parent/notifications/${id}/read`, { method: 'POST' });
+    await refresh();
+  }
+
+  return (
+    <>
+      <ParentPageHeader
+        eyebrow="Account activity"
+        title="Notifications"
+        description="Updates about new fees, verified payments, wallet credits, and refunds."
+      />
+      <section className="notification-list" aria-live="polite">
+        {data.notifications.map((item) => (
+          <article className={`notification-card ${item.readAt ? '' : 'notification-unread'}`} key={item.id}>
+            <span className={`notification-icon notification-${item.type}`} aria-hidden="true">●</span>
+            <div>
+              <div className="notification-heading">
+                <h2>{item.title}</h2>
+                <time dateTime={item.createdAt}>{formatDate(item.createdAt)}</time>
+              </div>
+              <p>{item.message}</p>
+            </div>
+            {!item.readAt && (
+              <button className="button button-ghost button-small" type="button" onClick={() => void markRead(item.id)}>
+                Mark read
+              </button>
+            )}
+          </article>
+        ))}
+        {!data.notifications.length && <div className="empty">No notifications yet.</div>}
+      </section>
+    </>
+  );
+}
+
+function ParentWallet({
+  data,
+  refresh,
+}: {
+  data: ParentOverviewData;
+  refresh: () => Promise<void>;
+}) {
+  const payableInvoices = data.students.flatMap((student) =>
+    student.invoices
+      .filter((invoice) => invoice.remainingAmount > 0)
+      .map((invoice) => ({ student, invoice })),
+  );
+  const [dialog, setDialog] = useState<'allocate' | 'refund' | null>(null);
+  const [studentId, setStudentId] = useState(payableInvoices[0]?.student.id ?? '');
+  const studentInvoices = payableInvoices.filter((item) => item.student.id === studentId);
+  const [invoiceId, setInvoiceId] = useState(studentInvoices[0]?.invoice.id ?? '');
+  const selected = payableInvoices.find((item) => item.invoice.id === invoiceId);
+  const [amount, setAmount] = useState(
+    Math.min(data.wallet.balance, selected?.invoice.remainingAmount ?? data.wallet.balance).toString(),
+  );
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  function chooseStudent(nextStudentId: string) {
+    const nextInvoice = payableInvoices.find((item) => item.student.id === nextStudentId);
+    setStudentId(nextStudentId);
+    setInvoiceId(nextInvoice?.invoice.id ?? '');
+    setAmount(
+      Math.min(data.wallet.balance, nextInvoice?.invoice.remainingAmount ?? data.wallet.balance).toString(),
+    );
+  }
+
+  function chooseInvoice(nextInvoiceId: string) {
+    const nextInvoice = payableInvoices.find((item) => item.invoice.id === nextInvoiceId);
+    setInvoiceId(nextInvoiceId);
+    setAmount(
+      Math.min(data.wallet.balance, nextInvoice?.invoice.remainingAmount ?? data.wallet.balance).toString(),
+    );
+  }
+
+  async function allocate(event: FormEvent) {
+    event.preventDefault();
+    setSubmitting(true);
+    setError('');
+    try {
+      await api('/api/parent/wallet/allocate', {
+        method: 'POST',
+        body: JSON.stringify({ invoiceId, amount: Number(amount) }),
+      });
+      setSuccess(`${formatSar(Number(amount))} was successfully applied to the selected fee.`);
+      setDialog(null);
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'The wallet payment could not be completed.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function requestRefund() {
+    setSubmitting(true);
+    setError('');
+    try {
+      const result = await api<{ refund: RefundRequest }>('/api/parent/wallet/refund', {
+        method: 'POST',
+        body: JSON.stringify({ amount: Number(amount) }),
+      });
+      setSuccess(
+        `Refund requested successfully. Expected by ${formatDate(result.refund.expectedAt)}.`,
+      );
+      setDialog(null);
+      await refresh();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'The refund request could not be submitted.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <>
+      <ParentPageHeader
+        eyebrow="Excess payments"
+        title="Wallet"
+        description="Manage money received above a school fee’s remaining balance."
+      />
+      {success && <ParentAlert variant="success">{success}</ParentAlert>}
+      {error && <ParentAlert variant="error">{error}</ParentAlert>}
+      <section className="parent-wallet-hero">
+        <div>
+          <span>Available balance</span>
+          <strong>{formatSar(data.wallet.balance)}</strong>
+          <p>Available only from verified excess payments.</p>
+        </div>
+        <div className="parent-wallet-actions">
+          <button
+            className="button button-primary"
+            type="button"
+            disabled={data.wallet.balance <= 0 || !payableInvoices.length}
+            onClick={() => {
+              setAmount(
+                Math.min(data.wallet.balance, selected?.invoice.remainingAmount ?? data.wallet.balance).toString(),
+              );
+              setDialog('allocate');
+            }}
+          >
+            Pay another fee
+          </button>
+          <button
+            className="button button-secondary"
+            type="button"
+            disabled={data.wallet.balance <= 0}
+            onClick={() => {
+              setAmount(data.wallet.balance.toString());
+              setDialog('refund');
+            }}
+          >
+            Request refund
+          </button>
+        </div>
+      </section>
+      <section className="panel">
+        <div className="panel-heading">
+          <div>
+            <p className="eyebrow">Wallet activity</p>
+            <h2>Available credits</h2>
+          </div>
+        </div>
+        <div className="parent-wallet-credit-list">
+          {data.wallet.credits.map((credit) => (
+            <div key={credit.id}>
+              <div>
+                <strong>{formatSar(credit.availableAmount)}</strong>
+                <span>{credit.paymentMethod === 'card' ? 'Card overpayment' : 'Bank-transfer overpayment'}</span>
+              </div>
+              <small>{formatDate(credit.createdAt)} · {credit.sourceTransactionId}</small>
+            </div>
+          ))}
+          {!data.wallet.credits.length && <p className="empty">No available wallet credits.</p>}
+        </div>
+      </section>
+      {data.wallet.refundRequests.length > 0 && (
+        <section className="panel">
+          <div className="panel-heading"><div><p className="eyebrow">Refunds</p><h2>Refund requests</h2></div></div>
+          {data.wallet.refundRequests.map((refund) => (
+            <div className="parent-refund-row" key={refund.id}>
+              <div><strong>{formatSar(refund.amount)}</strong><span>Requested {formatDate(refund.requestedAt)}</span></div>
+              <div>
+                <ParentStatus status={refund.status} />
+                <span>{refund.destination} · Expected {formatDate(refund.expectedAt)}</span>
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+      {dialog && (
+        <div className="modal-backdrop" role="presentation">
+          <section className="modal-card" role="dialog" aria-modal="true" aria-labelledby="wallet-dialog-title">
+            {dialog === 'allocate' ? (
+              <form onSubmit={allocate}>
+                <p className="eyebrow">Use wallet credit</p>
+                <h2 id="wallet-dialog-title">Pay another school fee</h2>
+                <p>Select a student and an outstanding fee, then confirm the amount to apply.</p>
+                <label>
+                  Student
+                  <select value={studentId} onChange={(event) => chooseStudent(event.target.value)}>
+                    {Array.from(new Map(payableInvoices.map((item) => [item.student.id, item.student])).values()).map(
+                      (student) => <option key={student.id} value={student.id}>{student.name}</option>,
+                    )}
+                  </select>
+                </label>
+                <label>
+                  Fee
+                  <select value={invoiceId} onChange={(event) => chooseInvoice(event.target.value)}>
+                    {studentInvoices.map((item) => (
+                      <option key={item.invoice.id} value={item.invoice.id}>
+                        {item.invoice.feeName} — {formatSar(item.invoice.remainingAmount)} remaining
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <div className="wallet-payment-summary">
+                  <span>Fee balance <strong>{formatSar(selected?.invoice.remainingAmount ?? 0)}</strong></span>
+                  <span>Wallet available <strong>{formatSar(data.wallet.balance)}</strong></span>
+                </div>
+                <label>
+                  Amount to pay
+                  <input
+                    type="number"
+                    min="1"
+                    max={Math.min(data.wallet.balance, selected?.invoice.remainingAmount ?? 0)}
+                    value={amount}
+                    onChange={(event) => setAmount(event.target.value)}
+                    required
+                  />
+                </label>
+                <div className="modal-actions">
+                  <button className="button button-ghost" type="button" onClick={() => setDialog(null)}>Cancel</button>
+                  <button className="button button-primary" type="submit" disabled={submitting}>
+                    {submitting ? 'Processing…' : 'Pay fee'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div>
+                <p className="eyebrow">Return wallet credit</p>
+                <h2 id="wallet-dialog-title">Confirm refund request</h2>
+                <p>The refund will be returned to the original payment method within five days.</p>
+                <label>
+                  Refund amount
+                  <input
+                    type="number"
+                    min="1"
+                    max={data.wallet.balance}
+                    value={amount}
+                    onChange={(event) => setAmount(event.target.value)}
+                    required
+                  />
+                </label>
+                <div className="modal-actions">
+                  <button className="button button-ghost" type="button" onClick={() => setDialog(null)}>Cancel</button>
+                  <button className="button button-primary" type="button" disabled={submitting} onClick={() => void requestRefund()}>
+                    {submitting ? 'Submitting…' : 'Confirm refund'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+    </>
+  );
+}
+
 function ParentHistory({ data }: { data: ParentOverviewData }) {
   const location = useLocation();
   const [studentFilter, setStudentFilter] = useState(
@@ -735,10 +1046,7 @@ function CheckoutPage({
       await api(`/api/parent/checkout/${session!.id}/transfers`, {
         method: 'POST',
         body: JSON.stringify({
-          intendedAmount:
-            session!.selectedPaymentMethod === 'virtual_iban'
-              ? Number(amount)
-              : session!.remainingAmount,
+          intendedAmount: Number(amount),
           ...(session!.selectedPaymentMethod === 'card'
             ? {
                 cardDetails: {
@@ -821,11 +1129,20 @@ function CheckoutPage({
                     ? 'HyperPay approved the card payment. The invoice was paid, and the reconciliation result is now visible in both parent and school records.'
                     : 'The provider credit was verified, the invoice was paid, and the reconciliation result is now visible in both parent and school records.'}
                 </p>
-                <strong>{formatSar(session.lastReceivedAmount ?? 0)} received</strong>
+                <strong>{formatSar(session.lastAppliedAmount ?? session.lastReceivedAmount ?? 0)} applied</strong>
+                {(session.lastExcessAmount ?? 0) > 0 && (
+                  <ParentAlert variant="warning">
+                    {formatSar(session.lastExcessAmount ?? 0)} was added to your wallet. Choose a
+                    refund or use it for another school fee.
+                  </ParentAlert>
+                )}
                 <small className="mono">{session.lastProviderTransactionId}</small>
-                <Link className="button button-primary" to="/parent/history">
-                  View reconciled payment
-                </Link>
+                <div className="parent-checkout-actions">
+                  <Link className="button button-primary" to="/parent/history">View reconciled payment</Link>
+                  {(session.lastExcessAmount ?? 0) > 0 && (
+                    <Link className="button button-secondary" to="/parent/wallet">Manage wallet</Link>
+                  )}
+                </div>
               </div>
             ) : (
               <>
@@ -837,8 +1154,8 @@ function CheckoutPage({
                   <span className="parent-secure-badge">Protected payment</span>
                 </div>
                 <p>
-                  Bank transfer requires the full remaining balance for each attempt. Card payment
-                  charges the complete remaining amount automatically.
+                  Enter the amount to pay. You may make a partial payment or pay the full remaining
+                  balance using either method.
                 </p>
                 {error && <ParentAlert variant="error">{error}</ParentAlert>}
                 {session.status === 'partially_paid' && session.lastReceivedAmount !== undefined && (
@@ -860,7 +1177,7 @@ function CheckoutPage({
                     <span className="parent-method-icon">↗</span>
                     <span>
                       <strong>Bank transfer</strong>
-                      <small>Enter and transfer the full remaining balance</small>
+                      <small>Pay any amount toward this fee</small>
                     </span>
                     <i aria-hidden="true" />
                   </button>
@@ -873,7 +1190,7 @@ function CheckoutPage({
                     <span className="parent-method-icon">▣</span>
                     <span>
                       <strong>Debit or credit card</strong>
-                      <small>Charge the full remaining balance automatically</small>
+                      <small>Pay any amount securely with HyperPay</small>
                     </span>
                     <i aria-hidden="true" />
                   </button>
@@ -883,7 +1200,7 @@ function CheckoutPage({
                     <div className="parent-method-details-heading">
                       <div>
                         <p className="eyebrow">Bank transfer details</p>
-                        <strong>Transfer the complete outstanding amount</strong>
+                        <strong>Transfer your selected payment amount</strong>
                       </div>
                       <span>{formatSar(session.remainingAmount)}</span>
                     </div>
@@ -917,7 +1234,7 @@ function CheckoutPage({
                       </span>
                       <div>
                         <p className="eyebrow">HyperPay secure checkout</p>
-                        <h2>{formatSar(session.remainingAmount)}</h2>
+                        <h2>{formatSar(Number(amount) || 0)}</h2>
                       </div>
                     </div>
                   </div>
@@ -940,16 +1257,17 @@ function CheckoutPage({
                   </div>
                 ) : (
                   <form className="parent-transfer-form" onSubmit={submitTransfer}>
-                    {session.selectedPaymentMethod === 'virtual_iban' && (
+                    {session.selectedPaymentMethod && (
                       <>
                         <label>
-                          Amount you will transfer
+                          {session.selectedPaymentMethod === 'card'
+                            ? 'Amount to charge'
+                            : 'Amount you will transfer'}
                           <div className="parent-amount-input">
                             <span>SAR</span>
                             <input
                               type="number"
-                              min={session.remainingAmount}
-                              max={session.remainingAmount}
+                              min="1"
                               step="1"
                               value={amount}
                               onChange={(event) => setAmount(event.target.value)}
@@ -958,8 +1276,8 @@ function CheckoutPage({
                           </div>
                         </label>
                         <small>
-                          Enter the full {formatSar(session.remainingAmount)} remaining balance.
-                          Reconciliation still uses only the provider-confirmed amount.
+                          Remaining balance: {formatSar(session.remainingAmount)}. Any verified
+                          excess is kept in your wallet until you choose what to do with it.
                         </small>
                       </>
                     )}
@@ -1042,7 +1360,7 @@ function CheckoutPage({
                         </label>
                         <div className="parent-card-confirmation">
                           <span>Total card charge</span>
-                          <strong>{formatSar(session.remainingAmount)}</strong>
+                          <strong>{formatSar(Number(amount) || 0)}</strong>
                         </div>
                       </div>
                     )}
@@ -1057,8 +1375,8 @@ function CheckoutPage({
                             ? 'Connecting to HyperPay…'
                             : 'Contacting provider…'
                           : session.selectedPaymentMethod === 'card'
-                            ? `Pay ${formatSar(session.remainingAmount)} with HyperPay`
-                            : `Confirm ${formatSar(session.remainingAmount)} transfer`}
+                            ? `Pay ${formatSar(Number(amount) || 0)} with HyperPay`
+                            : `Confirm ${formatSar(Number(amount) || 0)} transfer`}
                       </button>
                       <button className="button button-ghost" type="button" onClick={() => void cancel()}>
                         Cancel session
@@ -1160,6 +1478,7 @@ function ParentLayout({
   const navigate = useNavigate();
   const activeCheckout =
     data.checkoutSession && activeStatuses.includes(data.checkoutSession.status);
+  const unreadNotifications = data.notifications.filter((item) => !item.readAt).length;
 
   async function logout() {
     await api('/api/parent/auth/logout', { method: 'POST' });
@@ -1183,7 +1502,11 @@ function ParentLayout({
         <nav aria-label="Parent portal">
           <NavLink to="/parent/dashboard">Overview</NavLink>
           <NavLink to="/parent/invoices">School fees</NavLink>
+          <NavLink to="/parent/wallet">Wallet</NavLink>
           <NavLink to="/parent/history">Payment history</NavLink>
+          <NavLink to="/parent/notifications">
+            Notifications{unreadNotifications ? ` (${unreadNotifications})` : ''}
+          </NavLink>
           {activeCheckout && <NavLink to="/parent/checkout">Checkout</NavLink>}
         </nav>
         <div className="parent-account">
@@ -1203,6 +1526,11 @@ function ParentLayout({
           <Route path="/parent/invoices" element={<ParentInvoices data={data} />} />
           <Route path="/parent/students/:studentId" element={<StudentInvoicesRoute data={data} />} />
           <Route path="/parent/history" element={<ParentHistory data={data} />} />
+          <Route path="/parent/wallet" element={<ParentWallet data={data} refresh={refresh} />} />
+          <Route
+            path="/parent/notifications"
+            element={<ParentNotifications data={data} refresh={refresh} />}
+          />
           <Route path="*" element={<Navigate to="/parent/dashboard" replace />} />
         </Routes>
       </main>
@@ -1225,6 +1553,8 @@ function ProtectedParentPortal({ session }: { session: ParentSession }) {
 
   useEffect(() => {
     void refresh();
+    const timer = window.setInterval(() => void refresh(), 3000);
+    return () => window.clearInterval(timer);
   }, []);
 
   if (error) return <ParentAlert variant="error">{error}</ParentAlert>;

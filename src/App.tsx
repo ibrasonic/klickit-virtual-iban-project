@@ -4,6 +4,7 @@ import {
   useEffect,
   useId,
   useMemo,
+  useRef,
   useState,
 } from 'react';
 import {
@@ -130,6 +131,7 @@ function ProtectedLayout({ session }: { session: SessionContext }) {
     { to: '/students', label: 'Students & VIBANs', icon: '◎' },
     { to: '/invoices', label: 'Fee invoices', icon: '▤' },
     { to: '/parents', label: 'Parent record search', icon: '⌕' },
+    { to: '/notifications', label: 'Notifications', icon: '●' },
   ];
 
   return (
@@ -328,7 +330,13 @@ function DashboardPage() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    api<DashboardData>('/api/dashboard').then(setData).catch((reason: Error) => setError(reason.message));
+    const load = () =>
+      api<DashboardData>('/api/dashboard')
+        .then(setData)
+        .catch((reason: Error) => setError(reason.message));
+    void load();
+    const timer = window.setInterval(load, 3000);
+    return () => window.clearInterval(timer);
   }, []);
 
   if (error) return <Alert variant="error">{error}</Alert>;
@@ -665,6 +673,16 @@ function StudentsPage() {
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  const selectedVisibleCount = students.filter((student) => selected.has(student.id)).length;
+  const allVisibleSelected = students.length > 0 && selectedVisibleCount === students.length;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate =
+        selectedVisibleCount > 0 && !allVisibleSelected;
+    }
+  }, [allVisibleSelected, selectedVisibleCount]);
 
   async function loadStudents() {
     setLoading(true);
@@ -710,6 +728,18 @@ function StudentsPage() {
       const next = new Set(current);
       if (next.has(id)) next.delete(id);
       else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleAllVisible() {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (allVisibleSelected) {
+        students.forEach((student) => next.delete(student.id));
+      } else {
+        students.forEach((student) => next.add(student.id));
+      }
       return next;
     });
   }
@@ -772,7 +802,13 @@ function StudentsPage() {
               <thead>
                 <tr>
                   <th scope="col">
-                    <span className="sr-only">Select</span>
+                    <input
+                      ref={selectAllRef}
+                      type="checkbox"
+                      aria-label="Select all filtered students"
+                      checked={allVisibleSelected}
+                      onChange={toggleAllVisible}
+                    />
                   </th>
                   <th scope="col">Student</th>
                   <th scope="col">Parent</th>
@@ -1040,10 +1076,14 @@ function InvoicesPage() {
   const [error, setError] = useState('');
 
   useEffect(() => {
-    api<{ invoices: InvoiceGroup[] }>('/api/invoices')
-      .then((result) => setGroups(result.invoices))
-      .catch((reason: Error) => setError(reason.message))
-      .finally(() => setLoading(false));
+    const load = () =>
+      api<{ invoices: InvoiceGroup[] }>('/api/invoices')
+        .then((result) => setGroups(result.invoices))
+        .catch((reason: Error) => setError(reason.message))
+        .finally(() => setLoading(false));
+    void load();
+    const timer = window.setInterval(load, 3000);
+    return () => window.clearInterval(timer);
   }, []);
 
   return (
@@ -1667,6 +1707,72 @@ function NotFoundPage() {
   );
 }
 
+interface PortalNotification {
+  id: string;
+  type: string;
+  title: string;
+  message: string;
+  createdAt: string;
+  readAt?: string;
+}
+
+function SchoolNotificationsPage() {
+  const [items, setItems] = useState<PortalNotification[]>([]);
+  const [error, setError] = useState('');
+
+  async function load() {
+    try {
+      const result = await api<{ notifications: PortalNotification[] }>('/api/notifications');
+      setItems(result.notifications);
+      setError('');
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Notifications could not be loaded.');
+    }
+  }
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => void load(), 3000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  async function markRead(id: string) {
+    await api(`/api/notifications/${id}/read`, { method: 'POST' });
+    await load();
+  }
+
+  return (
+    <>
+      <PageHeader
+        eyebrow="School activity"
+        title="Notifications"
+        description="Invoice, payment, overpayment, wallet, and refund events shared with the finance team."
+      />
+      {error && <Alert variant="error">{error}</Alert>}
+      <section className="notification-list" aria-live="polite">
+        {items.map((item) => (
+          <article className={`notification-card ${item.readAt ? '' : 'notification-unread'}`} key={item.id}>
+            <span className={`notification-icon notification-${item.type}`} aria-hidden="true">●</span>
+            <div>
+              <div className="notification-heading">
+                <h2>{item.title}</h2>
+                <time dateTime={item.createdAt}>{formatDate(item.createdAt)}</time>
+              </div>
+              <p>{item.message}</p>
+            </div>
+            {!item.readAt && (
+              <button className="button button-ghost button-small" type="button" onClick={() => void markRead(item.id)}>
+                Mark read
+              </button>
+            )}
+          </article>
+        ))}
+        {!items.length && <div className="empty">No notifications yet.</div>}
+      </section>
+    </>
+  );
+}
+
 function PortalSelectionPage() {
   return (
     <main className="portal-choice-page">
@@ -1765,6 +1871,7 @@ function SchoolApp() {
         <Route path="/invoices/new" element={<CreateInvoicePage />} />
         <Route path="/invoices/:batchReference" element={<InvoiceDetailPage />} />
         <Route path="/parents" element={<ParentSearchPage />} />
+        <Route path="/notifications" element={<SchoolNotificationsPage />} />
         <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>

@@ -1160,6 +1160,7 @@ input::placeholder {
 
 .checkbox-label input,
 .student-choice input,
+th input[type="checkbox"],
 td input[type="checkbox"] {
   width: 17px;
   min-height: 17px;
@@ -3350,6 +3351,154 @@ td input[type="checkbox"] {
     font-weight: 850;
   }
 
+  .parent-wallet-hero {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 30px;
+    margin-bottom: 20px;
+    padding: 30px;
+    border-radius: 20px;
+    background:
+      radial-gradient(circle at 90% 10%, rgba(84, 220, 207, 0.2), transparent 16rem),
+      linear-gradient(135deg, #102b38, #12625f);
+    color: #fff;
+    box-shadow: 0 18px 42px rgba(13, 40, 49, 0.15);
+  }
+
+  .parent-wallet-hero > div:first-child {
+    display: grid;
+    gap: 6px;
+  }
+
+  .parent-wallet-hero span,
+  .parent-wallet-hero p {
+    margin: 0;
+    color: #c5dedd;
+    font-size: 0.78rem;
+  }
+
+  .parent-wallet-hero strong {
+    font-size: 2.45rem;
+    letter-spacing: -0.05em;
+  }
+
+  .parent-wallet-actions {
+    display: flex;
+    gap: 10px;
+  }
+
+  .parent-wallet-credit-list {
+    display: grid;
+  }
+
+  .parent-wallet-credit-list > div,
+  .parent-refund-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    padding: 15px 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .parent-wallet-credit-list > div:last-child {
+    border-bottom: 0;
+  }
+
+  .parent-wallet-credit-list > div > div,
+  .parent-refund-row > div {
+    display: grid;
+    gap: 3px;
+  }
+
+  .parent-wallet-credit-list span,
+  .parent-wallet-credit-list small,
+  .parent-refund-row span {
+    color: var(--muted);
+    font-size: 0.7rem;
+  }
+
+  .modal-backdrop {
+    position: fixed;
+    z-index: 100;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    padding: 20px;
+    background: rgba(8, 24, 33, 0.58);
+    backdrop-filter: blur(5px);
+  }
+
+  .modal-card {
+    width: min(520px, 100%);
+    max-height: calc(100vh - 40px);
+    overflow: auto;
+    padding: 28px;
+    border-radius: 18px;
+    background: #fff;
+    box-shadow: 0 30px 80px rgba(7, 22, 30, 0.3);
+  }
+
+  .modal-card h2 {
+    margin: 5px 0 8px;
+    color: var(--ink);
+    font-size: 1.65rem;
+  }
+
+  .modal-card > div > p:not(.eyebrow),
+  .modal-card form > p:not(.eyebrow) {
+    color: var(--muted);
+    line-height: 1.55;
+  }
+
+  .modal-card label {
+    display: grid;
+    gap: 7px;
+    margin-top: 16px;
+    color: var(--ink);
+    font-size: 0.78rem;
+    font-weight: 750;
+  }
+
+  .modal-card input,
+  .modal-card select {
+    min-height: 46px;
+    padding: 10px 12px;
+    border: 1px solid #cbd7dd;
+    border-radius: 9px;
+    background: #fff;
+  }
+
+  .wallet-payment-summary {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 16px;
+  }
+
+  .wallet-payment-summary span {
+    display: grid;
+    gap: 4px;
+    padding: 12px;
+    border-radius: 10px;
+    background: #f5f8f9;
+    color: var(--muted);
+    font-size: 0.7rem;
+  }
+
+  .wallet-payment-summary strong {
+    color: var(--ink);
+    font-size: 0.86rem;
+  }
+
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 24px;
+  }
+
   .parent-payment-result h1,
   .parent-payment-result p {
     margin: 0;
@@ -3745,5 +3894,99 @@ td input[type="checkbox"] {
 
   .login-panel {
     padding: 34px 20px;
+  }
+}
+
+.notification-list {
+  display: grid;
+  gap: 12px;
+}
+
+.notification-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 15px;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 7px 22px rgba(13, 29, 42, 0.045);
+}
+
+.notification-unread {
+  border-color: #add8d4;
+  background: linear-gradient(90deg, #f3fbfa, #fff 35%);
+}
+
+.notification-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border-radius: 10px;
+  background: var(--teal-soft);
+  color: var(--teal);
+  font-size: 0.62rem;
+}
+
+.notification-overpayment,
+.notification-refund {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.notification-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.notification-heading h2 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 0.92rem;
+}
+
+.notification-heading time {
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+
+.notification-card p {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+@media (max-width: 720px) {
+  .notification-card {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .notification-card > .button {
+    grid-column: 2;
+    justify-self: start;
+  }
+
+  .notification-heading {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .parent-wallet-hero {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .parent-wallet-actions {
+    flex-direction: column;
+  }
+
+  .wallet-payment-summary {
+    grid-template-columns: 1fr;
   }
 }

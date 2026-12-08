@@ -67,6 +67,63 @@ interface Payment {
   status: PaymentStatus;
   reconciliationStatus: 'reconciled' | 'pending' | 'failed';
   transactionDate: string;
+  source?: 'provider' | 'wallet';
+  paymentIntentId?: string;
+}
+
+interface Notification {
+  id: string;
+  audience: 'parent' | 'school';
+  parentId?: string;
+  type: 'invoice' | 'payment' | 'partial_payment' | 'overpayment' | 'refund' | 'wallet';
+  title: string;
+  message: string;
+  createdAt: string;
+  readAt?: string;
+}
+
+interface WalletCredit {
+  id: string;
+  parentId: string;
+  sourceTransactionId: string;
+  paymentMethod: ParentPaymentMethod;
+  amount: number;
+  availableAmount: number;
+  createdAt: string;
+}
+
+interface RefundRequest {
+  id: string;
+  parentId: string;
+  amount: number;
+  status: 'requested';
+  requestedAt: string;
+  expectedAt: string;
+  destination: string;
+}
+
+interface ProviderRequest {
+  id: string;
+  paymentIntentId: string;
+  provider: string;
+  paymentMethod: ParentPaymentMethod;
+  status: 'pending' | 'successful' | 'failed' | 'declined' | 'cancelled';
+  providerTransactionId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface ReconciliationRecord {
+  id: string;
+  paymentIntentId?: string;
+  studentId: string;
+  invoiceId: string;
+  virtualIban: string;
+  providerTransactionIds: string[];
+  verifiedAmount: number;
+  remainingAmount: number;
+  status: InvoiceStatus;
+  reconciledAt: string;
 }
 
 interface AuditEntry {
@@ -110,6 +167,8 @@ interface CheckoutSession {
   selectedPaymentMethod?: ParentPaymentMethod;
   intendedAmount?: number;
   lastReceivedAmount?: number;
+  lastAppliedAmount?: number;
+  lastExcessAmount?: number;
   lastProviderTransactionId?: string;
   transferCount: number;
   pendingTransferId?: string;
@@ -124,6 +183,22 @@ const checkoutSessions = new Map<string, CheckoutSession>();
 const processedProviderTransactions = new Set<string>();
 const previews = new Map<string, ImportPreview>();
 const publicReferenceKey = crypto.randomBytes(32);
+const notifications: Notification[] = [];
+const walletCredits: WalletCredit[] = [
+  {
+    id: 'wallet-credit-seed',
+    parentId: 'par-1',
+    sourceTransactionId: 'ARB-WALLET-OPENING',
+    paymentMethod: 'virtual_iban',
+    amount: 750,
+    availableAmount: 750,
+    createdAt: '2026-11-20T10:00:00.000Z',
+  },
+];
+const refundRequests: RefundRequest[] = [];
+const providerRequests: ProviderRequest[] = [];
+const reconciliationRecords: ReconciliationRecord[] = [];
+const providerWebhookSecret = process.env.PROVIDER_WEBHOOK_SECRET ?? 'local-provider-secret';
 
 const parents: Parent[] = [
   { id: 'par-1', name: 'Mariam Hassan', nationalId: '12345678910' },
@@ -300,6 +375,26 @@ const payments: Payment[] = [
 
 const auditLog: AuditEntry[] = [];
 
+notifications.push(
+  {
+    id: 'notification-wallet-opening',
+    audience: 'parent',
+    parentId: 'par-1',
+    type: 'wallet',
+    title: 'Wallet credit available',
+    message: 'SAR 750 is available to refund or apply to another school fee.',
+    createdAt: '2026-11-20T10:00:00.000Z',
+  },
+  {
+    id: 'notification-school-wallet-opening',
+    audience: 'school',
+    type: 'overpayment',
+    title: 'Parent credit requires a decision',
+    message: 'A SAR 750 parent credit is available for refund or fee allocation.',
+    createdAt: '2026-11-20T10:00:00.000Z',
+  },
+);
+
 function now() {
   return new Date().toISOString();
 }
@@ -411,7 +506,56 @@ function addAudit(action: string, detail: string) {
   auditLog.unshift({ id: uid('audit'), action, detail, createdAt: now() });
 }
 
+function addNotification(
+  audience: Notification['audience'],
+  type: Notification['type'],
+  title: string,
+  message: string,
+  parentId?: string,
+) {
+  notifications.unshift({
+    id: uid('notification'),
+    audience,
+    parentId,
+    type,
+    title,
+    message,
+    createdAt: now(),
+  });
+}
+
+function walletBalance(parentId: string) {
+  return walletCredits
+    .filter((credit) => credit.parentId === parentId)
+    .reduce((sum, credit) => sum + credit.availableAmount, 0);
+}
+
+function consumeWallet(parentId: string, amount: number) {
+  let remaining = amount;
+  const methods = new Set<ParentPaymentMethod>();
+  for (const credit of walletCredits
+    .filter((item) => item.parentId === parentId && item.availableAmount > 0)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
+    const used = Math.min(credit.availableAmount, remaining);
+    credit.availableAmount -= used;
+    if (used > 0) methods.add(credit.paymentMethod);
+    remaining -= used;
+    if (remaining === 0) break;
+  }
+  if (remaining !== 0) throw new Error('Wallet balance changed before the operation completed.');
+  return methods;
+}
+
 function isActiveCheckout(session: CheckoutSession) {
+  if (
+    session.status !== 'paid' &&
+    session.status !== 'cancelled' &&
+    session.status !== 'expired' &&
+    new Date(session.expiresAt).getTime() <= Date.now()
+  ) {
+    session.status = 'expired';
+    delete session.pendingTransferId;
+  }
   return (
     session.status === 'awaiting_payment_confirmation' ||
     session.status === 'awaiting_bank_confirmation' ||
@@ -462,6 +606,18 @@ function parentOverview(parentId: string) {
     students: linkedStudents,
     familyOutstanding: linkedStudents.reduce((sum, student) => sum + student.outstanding, 0),
     payments: parentPayments,
+    wallet: {
+      balance: walletBalance(parentId),
+      credits: walletCredits
+        .filter((credit) => credit.parentId === parentId && credit.availableAmount > 0)
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      refundRequests: refundRequests
+        .filter((request) => request.parentId === parentId)
+        .sort((a, b) => b.requestedAt.localeCompare(a.requestedAt)),
+    },
+    notifications: notifications
+      .filter((notification) => notification.audience === 'parent' && notification.parentId === parentId)
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
     checkoutSession: latestCheckoutForParent(parentId) ?? null,
   };
 }
@@ -496,32 +652,104 @@ function processProviderCredit(
     return;
   }
 
-  const amountToApply = Math.min(receivedAmount, invoiceView(invoice).remainingAmount);
-  if (amountToApply <= 0) return;
+  const remainingBeforePayment = invoiceView(invoice).remainingAmount;
+  const amountToApply = Math.min(receivedAmount, remainingBeforePayment);
+  const excessAmount = Math.max(0, receivedAmount - amountToApply);
+  if (amountToApply <= 0 && excessAmount <= 0) return;
   processedProviderTransactions.add(providerTransactionId);
-  payments.push({
-    id: uid('pay'),
-    invoiceId: invoice.id,
-    studentId: student.id,
-    providerTransactionId,
-    amount: amountToApply,
-    currency: 'SAR',
-    status: 'confirmed',
-    reconciliationStatus: 'reconciled',
-    transactionDate: now(),
-  });
+  if (amountToApply > 0) {
+    payments.push({
+      id: uid('pay'),
+      invoiceId: invoice.id,
+      studentId: student.id,
+      providerTransactionId,
+      amount: amountToApply,
+      currency: 'SAR',
+      status: 'confirmed',
+      reconciliationStatus: 'reconciled',
+      transactionDate: now(),
+      source: 'provider',
+      paymentIntentId: session.paymentIntentId,
+    });
+  }
+  const providerRequest = providerRequests
+    .filter((request) => request.paymentIntentId === session.paymentIntentId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  if (providerRequest) {
+    providerRequest.status = 'successful';
+    providerRequest.providerTransactionId = providerTransactionId;
+    providerRequest.updatedAt = now();
+  }
+  if (excessAmount > 0) {
+    walletCredits.push({
+      id: uid('wallet-credit'),
+      parentId: session.parentId,
+      sourceTransactionId: providerTransactionId,
+      paymentMethod: session.selectedPaymentMethod ?? 'virtual_iban',
+      amount: excessAmount,
+      availableAmount: excessAmount,
+      createdAt: now(),
+    });
+    addNotification(
+      'parent',
+      'overpayment',
+      'Extra payment added to your wallet',
+      `${excessAmount} SAR was received above the invoice balance. Choose a refund or apply it to another fee.`,
+      session.parentId,
+    );
+    addNotification(
+      'school',
+      'overpayment',
+      'Overpayment received',
+      `${student.name} has an excess credit of ${excessAmount} SAR awaiting the parent’s decision.`,
+    );
+  }
 
   const updatedInvoice = invoiceView(invoice);
   session.previouslyPaidAmount = updatedInvoice.paidAmount;
   session.remainingAmount = updatedInvoice.remainingAmount;
-  session.lastReceivedAmount = amountToApply;
+  session.lastReceivedAmount = receivedAmount;
+  session.lastAppliedAmount = amountToApply;
+  session.lastExcessAmount = excessAmount;
   session.lastProviderTransactionId = providerTransactionId;
   session.transferCount += 1;
   session.status = updatedInvoice.status === 'paid' ? 'paid' : 'partially_paid';
   delete session.pendingTransferId;
   addAudit(
     'Provider credit verified and reconciled',
-    `${providerTransactionId}: ${amountToApply} SAR applied to ${invoice.feeName} for ${student.name}`,
+    `${providerTransactionId}: ${amountToApply} SAR applied and ${excessAmount} SAR credited to wallet for ${student.name}`,
+  );
+  reconciliationRecords.push({
+    id: uid('reconciliation'),
+    paymentIntentId: session.paymentIntentId,
+    studentId: student.id,
+    invoiceId: invoice.id,
+    virtualIban: student.viban,
+    providerTransactionIds: payments
+      .filter((payment) => payment.invoiceId === invoice.id && payment.status === 'confirmed')
+      .map((payment) => payment.providerTransactionId),
+    verifiedAmount: updatedInvoice.paidAmount,
+    remainingAmount: updatedInvoice.remainingAmount,
+    status: updatedInvoice.status,
+    reconciledAt: now(),
+  });
+  const notificationType = updatedInvoice.status === 'paid' ? 'payment' : 'partial_payment';
+  addNotification(
+    'parent',
+    notificationType,
+    updatedInvoice.status === 'paid' ? 'School fee paid' : 'Partial payment received',
+    updatedInvoice.status === 'paid'
+      ? `${invoice.feeName} for ${student.name} is fully paid.`
+      : `${amountToApply} SAR was applied to ${invoice.feeName}. ${updatedInvoice.remainingAmount} SAR remains.`,
+    session.parentId,
+  );
+  addNotification(
+    'school',
+    notificationType,
+    updatedInvoice.status === 'paid' ? 'Invoice fully paid' : 'Partial payment reconciled',
+    updatedInvoice.status === 'paid'
+      ? `${invoice.feeName} for ${student.name} is fully paid and reconciled.`
+      : `${amountToApply} SAR was reconciled for ${student.name}; ${updatedInvoice.remainingAmount} SAR remains.`,
   );
 }
 
@@ -586,6 +814,15 @@ app.get('/api/dashboard', requireAuth, async (_request, response) => {
         invoiceName: invoices.find((invoice) => invoice.id === payment.invoiceId)?.feeName,
       })),
     audit: auditLog.slice(0, 5),
+  });
+
+});
+
+app.get('/api/reconciliations', requireAuth, (_request, response) => {
+  response.json({
+    reconciliations: reconciliationRecords
+      .slice()
+      .sort((a, b) => b.reconciledAt.localeCompare(a.reconciledAt)),
   });
 });
 
@@ -938,7 +1175,20 @@ app.post('/api/invoices', requireAuth, async (request, response) => {
       partialAllowed: Boolean(partialAllowed),
       createdAt: now(),
     });
+    addNotification(
+      'parent',
+      'invoice',
+      'New school fee assigned',
+      `${feeName} was assigned to ${student.name} for ${requiredAmount} SAR, due ${dueDate}.`,
+      student.parentId,
+    );
   }
+  addNotification(
+    'school',
+    'invoice',
+    'Fee invoice created',
+    `${feeName} was assigned to ${selected.length} student${selected.length === 1 ? '' : 's'}.`,
+  );
   addAudit('Fee invoice assigned', `${feeName} assigned to ${selected.length} students`);
   response.status(201).json({
     batchReference,
@@ -1066,6 +1316,153 @@ app.get('/api/parent/overview', requireParentAuth, async (_request, response) =>
   response.json(parentOverview(parentId));
 });
 
+app.get('/api/notifications', requireAuth, (_request, response) => {
+  response.json({
+    notifications: notifications
+      .filter((notification) => notification.audience === 'school')
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+  });
+});
+
+app.post('/api/notifications/:id/read', requireAuth, (request, response) => {
+  const notification = notifications.find(
+    (item) => item.id === String(request.params.id) && item.audience === 'school',
+  );
+  if (!notification) {
+    response.status(404).json({ message: 'The notification was not found.' });
+    return;
+  }
+  notification.readAt = now();
+  response.json({ notification });
+});
+
+app.post('/api/parent/notifications/:id/read', requireParentAuth, (request, response) => {
+  const { parentId } = response.locals.parentSession as { parentId: string };
+  const notification = notifications.find(
+    (item) =>
+      item.id === String(request.params.id) &&
+      item.audience === 'parent' &&
+      item.parentId === parentId,
+  );
+  if (!notification) {
+    response.status(404).json({ message: 'The notification was not found.' });
+    return;
+  }
+  notification.readAt = now();
+  response.json({ notification });
+});
+
+app.post('/api/parent/wallet/allocate', requireParentAuth, (request, response) => {
+  const { parentId } = response.locals.parentSession as { parentId: string };
+  const { invoiceId, amount: requestedAmount } = request.body as {
+    invoiceId?: string;
+    amount?: number;
+  };
+  const amount = Number(requestedAmount);
+  const invoice = invoiceId ? invoices.find((item) => item.id === invoiceId) : undefined;
+  const student = invoice ? students.find((item) => item.id === invoice.studentId) : undefined;
+  if (!invoice || !student || student.parentId !== parentId) {
+    response.status(404).json({ message: 'Select an available family fee.' });
+    return;
+  }
+  const view = invoiceView(invoice);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    response.status(400).json({ message: 'Enter a valid wallet payment amount.' });
+    return;
+  }
+  if (amount > view.remainingAmount) {
+    response.status(400).json({ message: 'The wallet payment cannot exceed the fee balance.' });
+    return;
+  }
+  if (amount > walletBalance(parentId)) {
+    response.status(400).json({ message: 'The wallet payment exceeds the available balance.' });
+    return;
+  }
+
+  consumeWallet(parentId, amount);
+  const providerTransactionId = `WAL-${publicReferenceToken('VR', student.id)}-${invoice.id
+    .replace(/[^a-z0-9]/gi, '')
+    .toUpperCase()}-${Date.now()}`;
+  payments.push({
+    id: uid('pay'),
+    invoiceId: invoice.id,
+    studentId: student.id,
+    providerTransactionId,
+    amount,
+    currency: 'SAR',
+    status: 'confirmed',
+    reconciliationStatus: 'reconciled',
+    transactionDate: now(),
+    source: 'wallet',
+  });
+  const updatedInvoice = invoiceView(invoice);
+  addAudit('Wallet credit allocated', `${amount} SAR applied to ${invoice.feeName} for ${student.name}`);
+  addNotification(
+    'parent',
+    'wallet',
+    'Wallet payment completed',
+    `${amount} SAR was applied to ${invoice.feeName} for ${student.name}.`,
+    parentId,
+  );
+  addNotification(
+    'school',
+    'wallet',
+    'Wallet credit applied',
+    `${amount} SAR was reconciled to ${invoice.feeName} for ${student.name}.`,
+  );
+  response.json({
+    payment: { providerTransactionId, amount },
+    invoice: updatedInvoice,
+    walletBalance: walletBalance(parentId),
+  });
+});
+
+app.post('/api/parent/wallet/refund', requireParentAuth, (request, response) => {
+  const { parentId } = response.locals.parentSession as { parentId: string };
+  const amount = Number((request.body as { amount?: number }).amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    response.status(400).json({ message: 'Enter a valid refund amount.' });
+    return;
+  }
+  if (amount > walletBalance(parentId)) {
+    response.status(400).json({ message: 'The refund exceeds the available wallet balance.' });
+    return;
+  }
+  const methods = consumeWallet(parentId, amount);
+  const expectedAt = new Date();
+  expectedAt.setDate(expectedAt.getDate() + 5);
+  const refund: RefundRequest = {
+    id: uid('refund'),
+    parentId,
+    amount,
+    status: 'requested',
+    requestedAt: now(),
+    expectedAt: expectedAt.toISOString(),
+    destination:
+      methods.size === 1 && methods.has('card')
+        ? 'Original card'
+        : methods.size === 1
+          ? 'Original bank account'
+          : 'Original payment methods',
+  };
+  refundRequests.unshift(refund);
+  addAudit('Refund requested', `${amount} SAR requested by parent ${parentId}`);
+  addNotification(
+    'parent',
+    'refund',
+    'Refund request submitted',
+    `${amount} SAR will be returned to the original payment method by ${expectedAt.toLocaleDateString('en-GB')}.`,
+    parentId,
+  );
+  addNotification(
+    'school',
+    'refund',
+    'Parent refund requested',
+    `A refund request for ${amount} SAR requires processing by ${expectedAt.toLocaleDateString('en-GB')}.`,
+  );
+  response.status(201).json({ refund, walletBalance: walletBalance(parentId) });
+});
+
 app.post('/api/parent/checkout', requireParentAuth, async (request, response) => {
   const { parentId } = response.locals.parentSession as { parentId: string };
   const { invoiceId } = request.body as { invoiceId?: string };
@@ -1095,8 +1492,19 @@ app.post('/api/parent/checkout', requireParentAuth, async (request, response) =>
     return;
   }
   if (!student.viban || student.vibanStatus !== 'active') {
-    response.status(409).json({ message: 'The student does not have an active Virtual IBAN.' });
-    return;
+    const result = await provisionStudent(student);
+    addAudit(
+      'Checkout Virtual IBAN check',
+      result.outcome === 'created'
+        ? `Virtual IBAN created for ${student.name}`
+        : `Virtual IBAN request failed for ${student.name}`,
+    );
+    if (result.outcome !== 'created' || !student.viban) {
+      response.status(409).json({
+        message: 'Payment cannot continue until the student has an active Virtual IBAN.',
+      });
+      return;
+    }
   }
   const createdAt = new Date();
   const session: CheckoutSession = {
@@ -1166,22 +1574,9 @@ app.post('/api/parent/checkout/:id/transfers', requireParentAuth, (request, resp
     response.status(400).json({ message: 'Select a payment method before continuing.' });
     return;
   }
-  const intendedAmount =
-    session.selectedPaymentMethod === 'card' ? session.remainingAmount : enteredAmount;
-  if (
-    session.selectedPaymentMethod === 'virtual_iban' &&
-    (!Number.isFinite(intendedAmount) || intendedAmount <= 0)
-  ) {
-    response.status(400).json({ message: 'Enter a valid bank-transfer amount.' });
-    return;
-  }
-  if (
-    session.selectedPaymentMethod === 'virtual_iban' &&
-    intendedAmount !== session.remainingAmount
-  ) {
-    response.status(400).json({
-      message: `Enter the complete remaining balance of ${session.remainingAmount} SAR for this bank transfer.`,
-    });
+  const intendedAmount = enteredAmount;
+  if (!Number.isFinite(intendedAmount) || intendedAmount <= 0) {
+    response.status(400).json({ message: 'Enter a valid payment amount.' });
     return;
   }
   if (session.selectedPaymentMethod === 'card') {
@@ -1205,15 +1600,19 @@ app.post('/api/parent/checkout/:id/transfers', requireParentAuth, (request, resp
 
   const pendingTransferId = uid('pending-transfer');
   const providerTransactionId = providerTransactionReference(session);
-  const receivedAmount =
-    session.selectedPaymentMethod === 'virtual_iban' &&
-    session.transferCount === 0 &&
-    intendedAmount >= 2000
-      ? intendedAmount - 1000
-      : intendedAmount;
+  const receivedAmount = intendedAmount;
   session.intendedAmount = intendedAmount;
   session.status = 'awaiting_bank_confirmation';
   session.pendingTransferId = pendingTransferId;
+  providerRequests.push({
+    id: uid('provider-request'),
+    paymentIntentId: session.paymentIntentId,
+    provider: session.selectedPaymentMethod === 'card' ? 'HyperPay' : 'Neotek / Al Rajhi Bank',
+    paymentMethod: session.selectedPaymentMethod,
+    status: 'pending',
+    createdAt: now(),
+    updatedAt: now(),
+  });
   setTimeout(
     () =>
       processProviderCredit(
@@ -1228,7 +1627,7 @@ app.post('/api/parent/checkout/:id/transfers', requireParentAuth, (request, resp
     checkoutSession: session,
     message:
       session.selectedPaymentMethod === 'card'
-        ? 'Card payment submitted to the HyperPay demo payment service.'
+        ? 'Card payment submitted to HyperPay.'
         : 'Transfer instructions confirmed. Waiting for the provider credit notification.',
   });
 });
@@ -1245,8 +1644,73 @@ app.post('/api/parent/checkout/:id/cancel', requireParentAuth, (request, respons
     return;
   }
   session.status = 'cancelled';
+  const providerRequest = providerRequests
+    .filter((item) => item.paymentIntentId === session.paymentIntentId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  if (providerRequest?.status === 'pending') {
+    providerRequest.status = 'cancelled';
+    providerRequest.updatedAt = now();
+  }
   delete session.pendingTransferId;
   response.json({ checkoutSession: session });
+});
+
+app.post('/api/provider/webhooks/credits', (request, response) => {
+  const signature = request.header('x-provider-signature') ?? '';
+  const expectedSignature = crypto
+    .createHmac('sha256', providerWebhookSecret)
+    .update(JSON.stringify(request.body))
+    .digest('hex');
+  const supplied = Buffer.from(signature);
+  const expected = Buffer.from(expectedSignature);
+  if (
+    supplied.length !== expected.length ||
+    !crypto.timingSafeEqual(supplied, expected)
+  ) {
+    response.status(401).json({ message: 'The provider notification signature is invalid.' });
+    return;
+  }
+  const {
+    paymentIntentId,
+    providerTransactionId,
+    creditedViban,
+    amount: requestedAmount,
+    status,
+  } = request.body as {
+    paymentIntentId?: string;
+    providerTransactionId?: string;
+    creditedViban?: string;
+    amount?: number;
+    status?: string;
+  };
+  if (providerTransactionId && processedProviderTransactions.has(providerTransactionId)) {
+    response.status(200).json({ duplicate: true });
+    return;
+  }
+  const session = Array.from(checkoutSessions.values()).find(
+    (item) => item.paymentIntentId === paymentIntentId,
+  );
+  const student = session ? students.find((item) => item.id === session.studentId) : undefined;
+  if (
+    !session ||
+    !student ||
+    student.viban !== creditedViban ||
+    status !== 'confirmed' ||
+    !providerTransactionId ||
+    !Number.isFinite(Number(requestedAmount)) ||
+    Number(requestedAmount) <= 0 ||
+    !session.pendingTransferId
+  ) {
+    response.status(400).json({ message: 'The provider credit notification could not be verified.' });
+    return;
+  }
+  processProviderCredit(
+    session.id,
+    session.pendingTransferId,
+    providerTransactionId,
+    Number(requestedAmount),
+  );
+  response.status(202).json({ accepted: true });
 });
 
 app.get('/api/audit', requireAuth, (_request, response) => {
